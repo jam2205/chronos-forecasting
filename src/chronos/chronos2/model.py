@@ -24,6 +24,7 @@ from .layers import (
     FeedForward,
     GroupSelfAttention,
     ResidualBlock,
+    TimeCrossAttention,
     TimeSelfAttention,
 )
 
@@ -32,6 +33,7 @@ from .layers import (
 class Chronos2EncoderBlockOutput(ModelOutput):
     hidden_states: torch.Tensor | None = None
     time_self_attn_weights: torch.Tensor | None = None
+    cross_attn_weights: torch.Tensor | None = None
     group_self_attn_weights: torch.Tensor | None = None
 
 
@@ -40,10 +42,19 @@ class Chronos2EncoderBlock(nn.Module):
         super().__init__()
         assert not config.is_decoder
 
+        self.use_cross_attention = getattr(config, "use_cross_attention", False)
+
+        # layer[0] = TimeSelfAttention, layer[1] = GroupSelfAttention, layer[2] = FeedForward
         self.layer = nn.ModuleList()
         self.layer.append(TimeSelfAttention(config))
         self.layer.append(GroupSelfAttention(config))
         self.layer.append(FeedForward(config))
+
+        # Cross-attention layer sits between TimeSelfAttention and GroupSelfAttention.
+        # Kept as a separate attribute so it does not disturb the existing layer[*] indices,
+        # preserving compatibility with pre-trained weight checkpoints.
+        if self.use_cross_attention:
+            self.cross_attn_layer = TimeCrossAttention(config)
 
     def forward(
         self,
@@ -52,9 +63,11 @@ class Chronos2EncoderBlock(nn.Module):
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         group_time_mask: torch.Tensor,
+        encoder_states: torch.Tensor | None = None,
+        cross_attention_mask: torch.Tensor | None = None,
         output_attentions: bool = False,
     ) -> Chronos2EncoderBlockOutput:
-        # apply time attention
+        # 1. Time self-attention (within-series, RoPE positional encoding)
         time_self_attn_outputs: AttentionOutput = self.layer[0](
             hidden_states,
             position_ids=position_ids,
@@ -63,18 +76,43 @@ class Chronos2EncoderBlock(nn.Module):
         )
         hidden_states = time_self_attn_outputs[0]
 
-        # apply group attention
+        # 2. Cross-attention to external encoder states (e.g. PatchTST embeddings).
+        #    Only active when use_cross_attention=True AND encoder_states are provided.
+        cross_attn_weights: torch.Tensor | None = None
+        if self.use_cross_attention and encoder_states is not None:
+            # cross_attention_mask shape: [batch, n_heads, chronos_seq_len, ext_seq_len]
+            # Defaults to an all-zeros additive mask (attend to all encoder tokens).
+            if cross_attention_mask is None:
+                cross_attention_mask = torch.zeros(
+                    hidden_states.shape[0],
+                    self.layer[0].self_attention.n_heads,
+                    hidden_states.shape[1],
+                    encoder_states.shape[1],
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+            cross_attn_out: AttentionOutput = self.cross_attn_layer(
+                hidden_states,
+                attention_mask=cross_attention_mask,
+                encoder_states=encoder_states,
+                output_attentions=output_attentions,
+            )
+            hidden_states = cross_attn_out[0]
+            cross_attn_weights = cross_attn_out.attn_weights
+
+        # 3. Group self-attention (cross-series within a group, no RoPE)
         group_self_attn_outputs: AttentionOutput = self.layer[1](
             hidden_states, attention_mask=group_time_mask, output_attentions=output_attentions
         )
         hidden_states = group_self_attn_outputs[0]
 
-        # apply feed forward layer
+        # 4. Feed-forward
         hidden_states = self.layer[2](hidden_states)
 
         return Chronos2EncoderBlockOutput(
             hidden_states=hidden_states,
             time_self_attn_weights=time_self_attn_outputs.attn_weights,
+            cross_attn_weights=cross_attn_weights,
             group_self_attn_weights=group_self_attn_outputs.attn_weights,
         )
 
@@ -83,6 +121,7 @@ class Chronos2EncoderBlock(nn.Module):
 class Chronos2EncoderOutput(ModelOutput):
     last_hidden_state: torch.Tensor | None = None
     all_time_self_attn_weights: tuple[torch.Tensor, ...] | None = None
+    all_cross_attn_weights: tuple[torch.Tensor, ...] | None = None
     all_group_self_attn_weights: tuple[torch.Tensor, ...] | None = None
 
 
@@ -138,6 +177,8 @@ class Chronos2Encoder(nn.Module):
         group_ids: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
+        encoder_states: torch.Tensor | None = None,
+        cross_attention_mask: torch.Tensor | None = None,
         output_attentions: bool = False,
     ) -> Chronos2EncoderOutput:
         batch_size, seq_length = inputs_embeds.size()[:-1]
@@ -155,6 +196,7 @@ class Chronos2Encoder(nn.Module):
         group_time_mask = self._construct_and_invert_group_time_mask(group_ids, attention_mask, inputs_embeds.dtype)
 
         all_time_self_attentions: tuple[torch.Tensor, ...] = ()
+        all_cross_attentions: tuple[torch.Tensor, ...] = ()
         all_group_self_attentions: tuple[torch.Tensor, ...] = ()
 
         hidden_states = self.dropout(inputs_embeds)
@@ -165,6 +207,8 @@ class Chronos2Encoder(nn.Module):
                 position_ids=position_ids,
                 attention_mask=extended_attention_mask,
                 group_time_mask=group_time_mask,
+                encoder_states=encoder_states,
+                cross_attention_mask=cross_attention_mask,
                 output_attentions=output_attentions,
             )
 
@@ -176,6 +220,8 @@ class Chronos2Encoder(nn.Module):
 
                 all_time_self_attentions = (*all_time_self_attentions, layer_outputs.time_self_attn_weights)
                 all_group_self_attentions = (*all_group_self_attentions, layer_outputs.group_self_attn_weights)
+                if layer_outputs.cross_attn_weights is not None:
+                    all_cross_attentions = (*all_cross_attentions, layer_outputs.cross_attn_weights)
 
         hidden_states = self.final_layer_norm(hidden_states)
         hidden_states = self.dropout(hidden_states)
@@ -183,6 +229,7 @@ class Chronos2Encoder(nn.Module):
         return Chronos2EncoderOutput(
             last_hidden_state=hidden_states,
             all_time_self_attn_weights=all_time_self_attentions,
+            all_cross_attn_weights=all_cross_attentions if all_cross_attentions else None,
             all_group_self_attn_weights=all_group_self_attentions,
         )
 
@@ -192,6 +239,7 @@ class Chronos2Output(ModelOutput):
     loss: torch.Tensor | None = None
     quantile_preds: torch.Tensor | None = None
     enc_time_self_attn_weights: tuple[torch.Tensor, ...] | None = None
+    enc_cross_attn_weights: tuple[torch.Tensor, ...] | None = None
     enc_group_self_attn_weights: tuple[torch.Tensor, ...] | None = None
 
 
@@ -557,6 +605,8 @@ class Chronos2Model(PreTrainedModel):
         num_output_patches: int = 1,
         future_target: torch.Tensor | None = None,
         future_target_mask: torch.Tensor | None = None,
+        encoder_states: torch.Tensor | None = None,
+        cross_attention_mask: torch.Tensor | None = None,
         output_attentions: bool = False,
     ):
         self._validate_input(
@@ -611,6 +661,8 @@ class Chronos2Model(PreTrainedModel):
             attention_mask=attention_mask,
             inputs_embeds=input_embeds,
             group_ids=group_ids,
+            encoder_states=encoder_states,
+            cross_attention_mask=cross_attention_mask,
             output_attentions=output_attentions,
         )
         return encoder_outputs, loc_scale, patched_future_covariates_mask, num_context_patches
@@ -625,6 +677,8 @@ class Chronos2Model(PreTrainedModel):
         num_output_patches: int = 1,
         future_target: torch.Tensor | None = None,
         future_target_mask: torch.Tensor | None = None,
+        encoder_states: torch.Tensor | None = None,
+        cross_attention_mask: torch.Tensor | None = None,
         output_attentions: bool = False,
     ) -> Chronos2Output:
         """Forward pass of the Chronos2 model.
@@ -680,6 +734,15 @@ class Chronos2Model(PreTrainedModel):
         future_target_mask
             Binary mask tensor of same shape as `future_target` indicating which values are valid (1) vs missing (0)
             If missing, the `future_target_mask` will be automatically constructed based on the NaN values in `future_target`.
+        encoder_states
+            Optional external encoder output of shape (batch_size, ext_seq_len, d_model) to fuse via
+            cross-attention (e.g. PatchTST or any other patch-level encoder).  The caller is responsible
+            for projecting the external embeddings to ``d_model`` before passing them here.
+            Only used when ``config.use_cross_attention=True``.
+        cross_attention_mask
+            Optional additive mask of shape (batch_size, num_heads, chronos_seq_len, ext_seq_len).
+            0 = attend, −inf = ignore.  If None and encoder_states is provided, all external tokens
+            are attended to (all-zeros mask).
         output_attentions
             Whether to return attention weights, by default False
 
@@ -703,6 +766,8 @@ class Chronos2Model(PreTrainedModel):
             num_output_patches=num_output_patches,
             future_target=future_target,
             future_target_mask=future_target_mask,
+            encoder_states=encoder_states,
+            cross_attention_mask=cross_attention_mask,
             output_attentions=output_attentions,
         )
         hidden_states: torch.Tensor = encoder_outputs[0]
@@ -752,5 +817,6 @@ class Chronos2Model(PreTrainedModel):
             loss=loss,
             quantile_preds=quantile_preds,
             enc_time_self_attn_weights=encoder_outputs.all_time_self_attn_weights,
+            enc_cross_attn_weights=encoder_outputs.all_cross_attn_weights,
             enc_group_self_attn_weights=encoder_outputs.all_group_self_attn_weights,
         )
